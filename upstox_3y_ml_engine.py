@@ -24,12 +24,14 @@ SINGLE_STOCK_CAP = 0.06
 TRAIL_STOP_DROP = 0.25
 BREADTH_ENTRY_FLOOR = 0.40
 
-# Walk-Forward ML Regime & Seasonality Overlay Config
+# Walk-Forward ML Regime & Seasonality Overlay Config (Tuned Floor & Curve)
 MIN_TRAIN_MONTHS = 6       # Prior realized month-ends needed before ML weights activate
 FWD_HORIZON_DAYS = 21      # Forward trading days used to label realized historical regimes
 L2_REG = 1.0               # L2 regularization strength against small-sample overfitting
-MIN_EXPOSURE_SCALE = 0.25  # Minimum deployment scale when breadth >= 40% & ML is cautious
-MAX_EXPOSURE_SCALE = 1.00  # Full deployment scale in strong ML-predicted regimes
+MIN_EXPOSURE_SCALE = 0.55  # Raised from 0.25 so weak ML scores trim rather than starve entries
+MAX_EXPOSURE_SCALE = 1.00  # Full deployment scale in high-confidence regimes
+PROB_SCALE_LOW = 0.15      # Probability at or below which MIN_EXPOSURE_SCALE applies
+PROB_SCALE_HIGH = 0.65     # Probability at or above which MAX_EXPOSURE_SCALE applies
 
 # Delivery friction + slippage (per leg)
 ENTRY_FRICTION = 0.0010 + 0.00015 + 0.00005 + 0.0015
@@ -360,7 +362,8 @@ def fit_predict_walkforward_prob(
 
 def exposure_scale_from_prob(prob_up: float) -> float:
     """Maps regime probability [0..1] smoothly into [MIN_EXPOSURE_SCALE..MAX_EXPOSURE_SCALE]."""
-    clipped = float(np.clip((prob_up - 0.40) / 0.35, 0.0, 1.0))
+    span = max(1e-6, PROB_SCALE_HIGH - PROB_SCALE_LOW)
+    clipped = float(np.clip((prob_up - PROB_SCALE_LOW) / span, 0.0, 1.0))
     return round(MIN_EXPOSURE_SCALE + clipped * (MAX_EXPOSURE_SCALE - MIN_EXPOSURE_SCALE), 4)
 
 
@@ -403,7 +406,6 @@ def run_simulation(
     dry_run = not (dispatch_orders and PLACE_SANDBOX_ORDERS)
     tag = "smallcap_multibagger_3y_ml" if use_ml_regime else "smallcap_multibagger_3y_base"
 
-    # Pre-seed realized month-ends from warmup period that have already matured before TEST_START_DATE
     realized_month_rows: list[pd.Series] = []
     start_pos_in_all = all_trading_days.index(eligible_days[0])
     for past_idx in range(0, max(0, start_pos_in_all - FWD_HORIZON_DAYS)):
@@ -420,7 +422,6 @@ def run_simulation(
         r_row = regime_df.loc[dt]
         breadth = float(r_row["breadth_200"])
 
-        # Add any newly matured historical month-end rows (strictly >= FWD_HORIZON_DAYS in the past)
         cur_all_idx = all_trading_days.index(dt)
         matured_idx = cur_all_idx - FWD_HORIZON_DAYS
         if matured_idx >= 0:
