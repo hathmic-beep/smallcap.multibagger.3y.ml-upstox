@@ -16,7 +16,7 @@ warnings.filterwarnings("ignore")
 # UPSTOX 3Y ML SMALLCAP ENGINE CONFIG (₹3 CRORE)
 # ==========================================
 STARTING_CAPITAL = 30_000_000.0
-TEST_START_DATE = "2023-12-11"
+TEST_START_DATE = os.getenv("TEST_START_DATE", "2023-12-11").strip()
 WARMUP_DAYS_BEFORE_START = 430
 
 MAX_HOLDINGS = 20
@@ -24,11 +24,11 @@ SINGLE_STOCK_CAP = 0.06
 TRAIL_STOP_DROP = 0.25
 BREADTH_ENTRY_FLOOR = 0.40
 
-# Walk-Forward ML Regime & Seasonality Overlay Config (Tuned Floor & Curve)
+# Walk-Forward ML Regime & Seasonality Overlay Config
 MIN_TRAIN_MONTHS = 6       # Prior realized month-ends needed before ML weights activate
 FWD_HORIZON_DAYS = 21      # Forward trading days used to label realized historical regimes
 L2_REG = 1.0               # L2 regularization strength against small-sample overfitting
-MIN_EXPOSURE_SCALE = 0.55  # Raised from 0.25 so weak ML scores trim rather than starve entries
+MIN_EXPOSURE_SCALE = 0.65  # Floor exposure scale so weak ML scores trim without starving upside
 MAX_EXPOSURE_SCALE = 1.00  # Full deployment scale in high-confidence regimes
 PROB_SCALE_LOW = 0.15      # Probability at or below which MIN_EXPOSURE_SCALE applies
 PROB_SCALE_HIGH = 0.65     # Probability at or above which MAX_EXPOSURE_SCALE applies
@@ -40,6 +40,7 @@ EXIT_FRICTION = 0.0010 + 0.00005 + 0.0015
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
 USE_SANDBOX = os.getenv("UPSTOX_SANDBOX", "true").lower() == "true"
 PLACE_SANDBOX_ORDERS = os.getenv("PLACE_SANDBOX_ORDERS", "false").lower() == "true"
+LOCAL_CANDLES_DIR = os.getenv("LOCAL_CANDLES_DIR", "data/candles").strip()
 
 UPSTOX_HIST_V3_BASE = "https://api.upstox.com/v3/historical-candle"
 UPSTOX_ORDER_V3_URL = "https://api-hft.upstox.com/v3/order/place"
@@ -72,6 +73,36 @@ def load_smallcap_symbols() -> list[str]:
     syms = [str(s).strip().upper() for s in df[col].dropna().unique() if str(s).strip()]
     print(f"[Universe] Loaded {len(syms)} symbols from NSE archive.")
     return syms
+
+
+def load_local_candles_if_present(symbols: list[str]) -> dict[str, pd.DataFrame]:
+    """Optional offline loader if per-symbol CSV files exist in LOCAL_CANDLES_DIR."""
+    if not LOCAL_CANDLES_DIR or not os.path.isdir(LOCAL_CANDLES_DIR):
+        return {}
+
+    loaded: dict[str, pd.DataFrame] = {}
+    for sym in symbols:
+        csv_path = os.path.join(LOCAL_CANDLES_DIR, f"{sym}.csv")
+        if not os.path.exists(csv_path):
+            continue
+        try:
+            df = pd.read_csv(csv_path)
+            date_col = next((c for c in ["Date", "date", "Timestamp", "timestamp"] if c in df.columns), None)
+            if not date_col:
+                continue
+            df["Date"] = pd.to_datetime(df[date_col]).dt.tz_localize(None).dt.normalize()
+            req = {"Open", "High", "Low", "Close", "Volume"}
+            if not req.issubset(set(df.columns)):
+                continue
+            df = df.dropna(subset=["Close", "Volume"]).drop_duplicates(subset=["Date"]).sort_values("Date").set_index("Date")
+            if len(df) >= 260:
+                loaded[sym] = df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+        except Exception:
+            continue
+
+    if loaded:
+        print(f"[Local Data] Loaded {len(loaded)} symbol CSVs from {LOCAL_CANDLES_DIR}.")
+    return loaded
 
 
 def map_upstox_equity_tokens(symbols: list[str]) -> dict[str, str]:
@@ -705,12 +736,14 @@ if __name__ == "__main__":
     t0 = time.time()
     symbols = load_smallcap_symbols()
     token_map = map_upstox_equity_tokens(symbols)
-    bars = fetch_upstox_3y_candles(token_map, UPSTOX_ACCESS_TOKEN)
+    bars = load_local_candles_if_present(symbols)
+    if not bars:
+        bars = fetch_upstox_3y_candles(token_map, UPSTOX_ACCESS_TOKEN)
     enriched = build_features(bars)
     all_days = sorted(list(set().union(*(df.index for df in enriched.values()))))
     regime_df = build_regime_feature_table(enriched, all_days)
 
-    ml_ledger = run_simulation(enriched, token_map, regime_df, use_ml_regime=True, dispatch_orders=True)
+    ml_ledger = run_simulation(enriched, token_map, regime_df, use_ml_regime=True, dispatch_orders=False)
     base_ledger = run_simulation(enriched, token_map, regime_df, use_ml_regime=False, dispatch_orders=False)
 
     save_and_export(ml_ledger, base_ledger)
